@@ -2,7 +2,8 @@ name: X tarama
 
 on:
   schedule:
-    - cron: '17 * * * *'      # her saat (UTC), saat başı yoğunluğundan kaçmak için :17
+    # Türkiye saatiyle 11:17, 12:17, 13:17 ve 22:17, 23:17 (cron UTC'dir: TR = UTC+3)
+    - cron: '17 8,9,10,19,20 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -12,7 +13,7 @@ concurrency:
 jobs:
   tara:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -53,6 +54,9 @@ jobs:
           X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
           X_CT0: ${{ secrets.X_CT0 }}
           PROXY: ${{ vars.USE_TOR == 'true' && 'socks5://127.0.0.1:9050' || '' }}
+          # Çalışmalar arasında en uzun boşluk 12 saat (23:17 → 11:17); akışta 13 saat geriye in
+          GERI_SAAT: '13'
+          MAX_KAYDIRMA: '150'
         run: python tara.py
 
       - name: Hata ekran görüntüsü
