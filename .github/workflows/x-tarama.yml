@@ -1,0 +1,65 @@
+name: X tarama
+
+on:
+  schedule:
+    - cron: '17 * * * *'      # her saat (UTC), saat başı yoğunluğundan kaçmak için :17
+  workflow_dispatch:
+
+concurrency:
+  group: x-tarama
+  cancel-in-progress: false
+
+jobs:
+  tara:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Python paketleri
+        run: pip install -r requirements.txt
+
+      - name: Chromium önbelleği
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Chromium
+        run: python -m playwright install --with-deps --only-shell chromium
+
+      # İsteğe bağlı Tor: Settings → Secrets and variables → Actions → Variables → USE_TOR = true
+      # Önerilmez: giriş yapılmış hesap her saat başka ülkeden görünür, X hesabı kilitleyebilir.
+      - name: Tor (isteğe bağlı)
+        if: vars.USE_TOR == 'true'
+        run: |
+          sudo apt-get install -y tor
+          sudo systemctl start tor
+          for i in $(seq 1 30); do
+            curl -s --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip | grep -q '"IsTor":true' && { echo "Tor hazır"; exit 0; }
+            sleep 3
+          done
+          echo "Tor bağlanamadı"; exit 1
+
+      - name: Tara ve news tablosuna gönder
+        env:
+          NEWS_WEBAPP_URL: ${{ secrets.NEWS_WEBAPP_URL }}
+          NEWS_WEBHOOK_KEY: ${{ secrets.NEWS_WEBHOOK_KEY }}
+          X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
+          X_CT0: ${{ secrets.X_CT0 }}
+          PROXY: ${{ vars.USE_TOR == 'true' && 'socks5://127.0.0.1:9050' || '' }}
+        run: python tara.py
+
+      - name: Hata ekran görüntüsü
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-ekran
+          path: debug.png
+          retention-days: 3
+          if-no-files-found: ignore
