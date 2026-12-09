@@ -260,6 +260,7 @@ class Oturum:
 
         dom_say = dom_topla(self.page, self.bulunan)
         bos_tur = 0
+        eski_sayfa = 0
         for i in range(max_kaydirma):
             once = len(self.bulunan)
             self.page.mouse.wheel(0, random.randint(2000, 3000))
@@ -277,13 +278,24 @@ class Oturum:
                     break
             else:
                 bos_tur = 0
-            if self.bulunan and i >= 2 and min(t["date"] for t in self.bulunan.values()) < sinir:
-                break
+            # 10.12: durma ölçütü bu kaydırmada GELEN tweetlerin en yenisi. Eskiden tüm bulunanların en eskisine
+            # bakılıyordu; akıştaki tek bir eski tweet (alıntı / reklam / sabit, ör. 14.10) ilk 3 kaydırmada turu
+            # bitiriyordu → her turda yalnız ilk sayfa (~35 tweet) okunuyordu.
+            yeniler = list(self.bulunan.values())[once:]
+            if yeniler and i >= 2 and max(t["date"] for t in yeniler) < sinir:
+                eski_sayfa += 1
+                if eski_sayfa >= 2:
+                    break
+            else:
+                eski_sayfa = 0
 
         print(f"  X istekleri: {dict(self.graphql) or 'YOK'} | ekrandan: {dom_say}")
         if self.bulunan:
-            en_eski = min(t["date"] for t in self.bulunan.values()).astimezone(timezone(timedelta(hours=3)))
-            print(f"  inilen en eski tweet: {en_eski:%d.%m %H:%M} (hedef {geri_saat:g} saat)")
+            tarihler = sorted(t["date"] for t in self.bulunan.values())
+            tr = timezone(timedelta(hours=3))
+            sinirda = sum(1 for d in tarihler if d >= sinir)
+            print(f"  kaydırma: {i + 1} · son {geri_saat:g} saatte {sinirda} tweet · "
+                  f"en eski {tarihler[0].astimezone(tr):%d.%m %H:%M}, ortanca {tarihler[len(tarihler)//2].astimezone(tr):%d.%m %H:%M}")
         else:
             try:
                 print("  sayfa metni:", self.page.inner_text("body")[:500].replace("\n", " | "))
