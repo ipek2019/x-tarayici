@@ -1,12 +1,45 @@
 # x-tarayici
 
-@newscenter724 hesabının **Takip edilenler** akışını saatte bir okur. Tweet'leri news tablosundaki (`linkler` sekmesi) kategoriye göre ilgili ülke sekmesine yazar. Tampermonkey'in yerine geçer: news Apps Script'teki aynı `doGet`/`doPost` uç noktasını kullanır, Apps Script'te değişiklik gerekmez.
+Bu program @newscenter724 hesabının X akışlarını uzun bir tarayıcı oturumunda okur. Okuduğu tweet'leri news tablosuna yazar: hangi ülke sekmesine gideceği `linkler` sekmesindeki kategoriden belirlenir. Program Tampermonkey'in yerini alır ve news Apps Script'teki aynı `doGet`/`doPost` uç noktasını kullanır. Apps Script'te değişiklik gerekmez.
+
+İki iş akışı (workflow) var:
+
+| İş akışı | Dosya | Ne okur | Ne zaman (TR saati) |
+|---|---|---|---|
+| X tarama (genel 20-24) | `x-tarama.yml` | Ana akışta **Takip edilenler** sekmesi | Her gün 20:00 – 24:00 |
+| X tarama (Türkiye 00:05-18) | `x-turkiye.yml` | "türkiye haber" X listesi (`LISTE_ID`) | Her gün 00:05 – 18:00, dört parça halinde |
 
 ## Nasıl çalışır
-1. news uç noktasından takip edilecek X hesaplarının listesini alır (`linkler` sekmesinde RSS sütunu boş olan X satırları).
-2. Playwright ile, @newscenter724 çerezleriyle `x.com/home` → **Takip edilenler** sekmesini açar. Son 3 saate inene kadar aşağı kaydırır.
-3. Tweet'leri sayfanın kendi ağ yanıtlarından okur. Retweet ve yanıtlar atlanır, t.co linkleri açılır.
-4. Her hesabın tweet'lerini `doPost` ile gönderir. Uç nokta tekrarları ayıklar ve ilgili sekmeye, Özet'e ve Log'a yazar.
+1. Program önce news uç noktasından takip edilecek X hesaplarının listesini alır. Bunlar `linkler` sekmesinde RSS sütunu boş olan X satırlarıdır.
+2. Ardından Playwright ile Chromium'u açar. Tarayıcıya @newscenter724 çerezleri verilir ve trafik varsayılan olarak Tor üzerinden geçer.
+3. Oturum boyunca **tek bir tarayıcı** açık kalır ve her `ARALIK_DK` dakikada bir şu tur çalışır: sayfa yenilenir, akışta aşağı kaydırılır, bulunan tweet'ler gönderilir.
+   - **İlk tur:** `GERI_SAAT` saat geriye inene kadar kaydırır. En fazla `MAX_KAYDIRMA` kez kaydırır.
+   - **Sonraki turlar:** 1 saat geriye iner, en fazla 40 kez kaydırır. Bu değerler kodda sabittir.
+   - **Durma koşulu:** Bir kaydırmada yüklenen tweet'lerin **hepsi** hedef süreden eskiyse ve bu iki kaydırmada üst üste olursa kaydırma biter. Tek bir eski tweet kaydırmayı durdurmaz; alıntı, reklam ya da sabitlenmiş tweet olabilir.
+4. Tweet'ler sayfanın kendi ağ yanıtlarından okunur. Bu yanıtlar `HomeLatestTimeline`, `HomeTimeline` ve `ListLatestTweetsTimeline` istekleridir. Ağ yanıtı okunamazsa program ekrandaki tweet kartlarını okur. Retweet'ler ve yanıtlar atlanır, t.co linkleri gerçek adreslerine çevrilir.
+5. Her hesabın tweet'leri `doPost` ile gönderilir. Uç nokta tekrarları ayıklar ve tweet'leri ilgili sekmeye, Özet'e ve Log'a yazar. Log'da bu satırların yöntemi "Tampermonkey" görünür. Oturum içinde bir kez gönderilen tweet bir daha gönderilmez.
+6. Oturum ya `SURE_DK` dakika dolunca ya da `BITIS_SAATLERI`'ndeki ilk uygun saatte biter. Uygun saat, en az 30 dakika sonraki ilk saattir. Üst üste 3 tur başarısız olursa oturum yine kapanır.
+
+## Çalışan ayarlar
+
+| Ayar | Anlamı | Genel (`x-tarama.yml`) | Türkiye (`x-turkiye.yml`) | Kodda varsayılan |
+|---|---|---|---|---|
+| zamanlama (cron, UTC) | başlangıç | `0 17 * * *`, yani 20:00 | `5 21`, `30 1`, `0 6`, `30 10`; yani 00:05, 04:30, 09:00, 13:30 | – |
+| `timeout-minutes` | GitHub'ın işi kestiği süre | 275 | 300 | – |
+| `LISTE_ID` | boşsa ana akış okunur, doluysa bu X listesi | boş | `2130659753722327315` | boş |
+| `BITIS_SAATLERI` | oturumun kapanacağı TR saatleri | `00:00` | `04:30,09:00,13:30,18:00` | boş |
+| `SURE_DK` | oturumun en uzun süresi (dakika) | 250 | 290 | 240 |
+| `ARALIK_DK` | iki tur arası (dakika) | 15 | 15 | 15 |
+| `GERI_SAAT` | ilk turda kaç saat geriye inilsin | 21, yani dün 24:00'ten bu yana | 7, yani dün 18:00'den bu yana | 13 |
+| `MAX_KAYDIRMA` | ilk turda en fazla kaydırma | 400 | 200 | 150 |
+| Tor | `PROXY` = `socks5://127.0.0.1:9050` | açık | açık | – |
+
+Türkiye taraması GitHub'ın 6 saatlik iş sınırına takılmaması için dört parçaya bölünmüştür. Her parça bir sonraki parçanın başladığı saatte kapanır.
+
+## Tor
+Tor **varsayılan olarak açıktır**. Tor olmadan GitHub'ın IP adreslerinden X'e bağlanınca Cloudflare doğrulama sayfası çıkıyor. İş akışı Tor'u `MaxCircuitDirtiness 18000` ayarıyla başlatır. Böylece oturum boyunca aynı çıkış IP'si kullanılır ve hesap tur başına farklı bir ülkeden bağlanmış görünmez.
+
+Tor'u kapatmak için Settings → Secrets and variables → Actions → Variables altında `USE_TOR` = `false` tanımlayın.
 
 ## Kurulum
 **Secrets** (Settings → Secrets and variables → Actions → New repository secret):
@@ -20,14 +53,13 @@
 
 Not: Bu çerezler, o tarayıcıda X'ten **çıkış yapılırsa** geçersizleşir. Bunun için @newscenter724'ü ayrı bir Chrome profilinde açık bırakın.
 
-**Deneme:** Actions → X tarama → Run workflow. Günlükte her hesap için `@hesap: N tweet → M yeni` satırları görünür. Hata olursa "debug-ekran" dosyasında X'in ne gösterdiğini görebilirsiniz.
+**Elle çalıştırma:** Actions → iş akışını seçin → Run workflow. Günlükte her turda şunlar görünür:
+- `X istekleri: …`
+- `kaydırma: N · son X saatte M tweet · en eski … ortanca …`
+- her hesap için `@hesap: N tweet → M yeni`
+- `bu tur N yeni haber · toplam M`
 
-## İsteğe bağlı Tor
-Variables → `USE_TOR` = `true`. **Önerilmez**: Giriş yapılmış hesap her saat farklı bir ülkeden bağlanmış görünür. X bu durumda hesabı doğrulamaya alır ya da kilitler.
-
-## Ayarlar (ortam değişkeni)
-- `GERI_SAAT` (3): akışta kaç saat geriye inilsin
-- `MAX_KAYDIRMA` (40): en fazla kaydırma sayısı
+İş başarısız olursa "debug" dosyasında X'in ne gösterdiğini görebilirsiniz.
 
 ## Dakika kotası
-Depo özel (private) ise ücretsiz kota ayda 2000 dakika. Bir çalışma Chromium önbellekteyken yaklaşık 1,5–2 dakika sürer. Saatlik çalışma ayda 1100–1450 dakika eder.
+Depo herkese açık (public) olduğu için GitHub Actions dakikaları sınırsızdır. Depo özel (private) yapılırsa ücretsiz kota ayda 2000 dakika olur. Bu kota günlük yaklaşık 4 + 18 saatlik çalışmaya yetmez.
