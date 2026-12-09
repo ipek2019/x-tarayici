@@ -1,19 +1,19 @@
-name: X tarama
+name: X tarama (genel 20-24)
 
 on:
   schedule:
-    # Türkiye saatiyle 11:17, 12:17, 13:17 ve 22:17, 23:17 (cron UTC'dir: TR = UTC+3)
-    - cron: '17 8,9,10,19,20 * * *'
+    # Türkiye saatiyle 20:00'de başlar, 24:00'te biter (cron UTC'dir: TR = UTC+3)
+    - cron: '0 17 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: x-tarama
+  group: x-genel
   cancel-in-progress: false
 
 jobs:
   tara:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 275
     steps:
       - uses: actions/checkout@v4
 
@@ -34,13 +34,15 @@ jobs:
       - name: Chromium
         run: python -m playwright install --with-deps --only-shell chromium
 
-      # İsteğe bağlı Tor: Settings → Secrets and variables → Actions → Variables → USE_TOR = true
-      # Önerilmez: giriş yapılmış hesap her saat başka ülkeden görünür, X hesabı kilitleyebilir.
-      - name: Tor (isteğe bağlı)
-        if: vars.USE_TOR == 'true'
+      # Tor varsayılan olarak açık. Kapatmak için: Settings → Secrets and variables → Actions
+      # → Variables → USE_TOR = false
+      - name: Tor
+        if: vars.USE_TOR != 'false'
         run: |
           sudo apt-get install -y tor
-          sudo systemctl start tor
+          # Aynı çıkış IP'si oturum boyunca kalsın: devre 5 saat yenilenmesin
+          echo "MaxCircuitDirtiness 18000" | sudo tee -a /etc/tor/torrc
+          sudo systemctl restart tor
           for i in $(seq 1 30); do
             curl -s --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip | grep -q '"IsTor":true' && { echo "Tor hazır"; exit 0; }
             sleep 3
@@ -53,10 +55,14 @@ jobs:
           NEWS_WEBHOOK_KEY: ${{ secrets.NEWS_WEBHOOK_KEY }}
           X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
           X_CT0: ${{ secrets.X_CT0 }}
-          PROXY: ${{ vars.USE_TOR == 'true' && 'socks5://127.0.0.1:9050' || '' }}
-          # Çalışmalar arasında en uzun boşluk 12 saat (23:17 → 11:17); akışta 13 saat geriye in
-          GERI_SAAT: '13'
-          MAX_KAYDIRMA: '150'
+          PROXY: ${{ vars.USE_TOR != 'false' && 'socks5://127.0.0.1:9050' || '' }}
+          PYTHONUNBUFFERED: '1'
+          LISTE_ID: ''               # boş = ana akış, "Takip edilenler" (256 hesap)
+          BITIS_SAATLERI: '00:00'    # gece yarısı kapanır
+          SURE_DK: '250'             # en fazla ~4 saat
+          ARALIK_DK: '15'            # aşağı kay → yenile → tekrar kay, 15 dakikada bir
+          GERI_SAAT: '21'            # ilk turda dünkü 24:00'ten bu yana inilir
+          MAX_KAYDIRMA: '400' 
         run: python tara.py
 
       - name: Hata ekran görüntüsü
