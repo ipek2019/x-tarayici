@@ -11,8 +11,12 @@ Ortam değişkenleri (GitHub Secrets):
   X_CT0             @newscenter724 tarayıcı çerezi ct0
 İsteğe bağlı:
   PROXY             ör. socks5://127.0.0.1:9050 (Tor). Varsayılan: yok
-  GERI_SAAT         akışta kaç saat geriye inilsin (varsayılan 3)
-  MAX_KAYDIRMA      en fazla kaç kez aşağı kaydırılsın (varsayılan 40)
+  GERI_SAAT         ilk turda akışta kaç saat geriye inilsin (varsayılan 13)
+  MAX_KAYDIRMA      ilk turda en fazla kaç kez kaydırılsın (varsayılan 150)
+  SURE_DK           aynı tarayıcı oturumu kaç dakika açık kalsın (varsayılan 240 = 4 saat)
+  ARALIK_DK         akış kaç dakikada bir yenilensin (varsayılan 15)
+  LISTE_ID          doluysa ana akış yerine bu X listesi okunur (ör. türkiye haber listesi)
+  BITIS_SAATLERI    oturumun biteceği TR saatleri; şimdiden en az 30 dk sonraki ilki seçilir
 """
 import json
 import os
@@ -32,11 +36,16 @@ KEY = os.environ.get("NEWS_WEBHOOK_KEY", "").strip()
 AUTH = os.environ.get("X_AUTH_TOKEN", "").strip()
 CT0 = os.environ.get("X_CT0", "").strip()
 PROXY = os.environ.get("PROXY", "").strip()
-GERI_SAAT = float(os.environ.get("GERI_SAAT", "3"))
-MAX_KAYDIRMA = int(os.environ.get("MAX_KAYDIRMA", "40"))
+GERI_SAAT = float(os.environ.get("GERI_SAAT", "13"))      # ilk turda akışta kaç saat geriye inilsin
+MAX_KAYDIRMA = int(os.environ.get("MAX_KAYDIRMA", "150"))  # ilk turda en fazla kaydırma
+SURE_DK = float(os.environ.get("SURE_DK", "240"))          # oturum ne kadar açık kalsın (dakika)
+ARALIK_DK = float(os.environ.get("ARALIK_DK", "15"))       # akış kaç dakikada bir yenilensin
+LISTE_ID = os.environ.get("LISTE_ID", "").strip()          # boşsa ana akış (Takip edilenler), doluysa bu X listesi
+BITIS_SAATLERI = os.environ.get("BITIS_SAATLERI", "").strip()  # ör. "04:30,09:00,13:30,18:00" (TR saati)
+TR = timezone(timedelta(hours=3))
 CLIENT = "github-" + uuid.uuid4().hex[:8]
 
-TIMELINE_ADLARI = ("HomeLatestTimeline", "HomeTimeline")
+TIMELINE_ADLARI = ("HomeLatestTimeline", "HomeTimeline", "ListLatestTweetsTimeline")
 
 
 # ----------------------------------------------------------------- ayrıştırma
@@ -132,66 +141,205 @@ def news_bitti():
 
 # ----------------------------------------------------------------- tarayıcı
 
-def akisi_oku():
-    bulunan = {}
-    sinir = datetime.now(timezone.utc) - timedelta(hours=GERI_SAAT)
+DOM_JS = r"""
+() => [...document.querySelectorAll('article[data-testid="tweet"]')].map(a => {
+  const t = a.querySelector('a[href*="/status/"] time');
+  const link = t ? t.closest('a').getAttribute('href') : null;
+  const txt = a.querySelector('[data-testid="tweetText"]');
+  return {
+    link: link,
+    date: t ? t.getAttribute('datetime') : null,
+    text: txt ? txt.innerText : '',
+    social: !!a.querySelector('[data-testid="socialContext"]'),
+  };
+})
+"""
 
-    def yanit(resp):
-        if not any(a in resp.url for a in TIMELINE_ADLARI):
-            return
+
+def dom_topla(page, bulunan):
+    """Ağ yanıtı yakalanamazsa yedek: ekrandaki tweet kartlarını okur."""
+    try:
+        kartlar = page.evaluate(DOM_JS)
+    except Exception:
+        return 0
+    n = 0
+    for k in kartlar:
+        if not k.get("link") or not k.get("date") or k.get("social"):   # social: retweet / sabit
+            continue
+        parca = k["link"].strip("/").split("/")          # kullanici/status/123
+        if len(parca) < 3 or parca[1] != "status":
+            continue
+        tid = parca[2]
+        if tid in bulunan:
+            continue
         try:
-            tweetleri_bul(resp.json(), bulunan)
+            d = datetime.fromisoformat(k["date"].replace("Z", "+00:00"))
         except Exception:
-            pass
+            continue
+        bulunan[tid] = {"id": tid, "user": parca[0], "text": " ".join((k["text"] or "").split()),
+                        "date": d, "reply": False}
+        n += 1
+    return n
 
-    with sync_playwright() as p:
+
+
+class Oturum:
+    """Tek tarayıcı, tek giriş: SURE_DK boyunca açık kalır, ARALIK_DK'da bir akışı yeniler."""
+
+    def __init__(self, p):
         launch = {"headless": True}
         if PROXY:
             launch["proxy"] = {"server": PROXY}
-        browser = p.chromium.launch(**launch)
-        ctx = browser.new_context(locale="tr-TR", timezone_id="Europe/Istanbul",
-                                  viewport={"width": 1280, "height": 1600})
-        ctx.add_cookies([
+        self.browser = p.chromium.launch(**launch)
+        self.ctx = self.browser.new_context(locale="tr-TR", timezone_id="Europe/Istanbul",
+                                            viewport={"width": 1280, "height": 1600})
+        self.ctx.add_cookies([
             {"name": "auth_token", "value": AUTH, "domain": ".x.com", "path": "/", "secure": True, "httpOnly": True},
             {"name": "ct0", "value": CT0, "domain": ".x.com", "path": "/", "secure": True},
         ])
-        page = ctx.new_page()
-        page.on("response", yanit)
+        self.page = self.ctx.new_page()
+        self.bulunan = {}
+        self.graphql = defaultdict(int)
+        self.page.on("response", self._yanit)
 
-        page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=90_000)
+    def _yanit(self, resp):
+        if "/graphql/" in resp.url:
+            ad = resp.url.split("?")[0].rsplit("/", 1)[-1]
+            self.graphql[f"{ad}:{resp.status}"] += 1
+        if not any(a in resp.url for a in TIMELINE_ADLARI):
+            return
         try:
-            page.wait_for_selector('[data-testid="primaryColumn"]', timeout=45_000)
+            tweetleri_bul(resp.json(), self.bulunan)
+        except Exception as e:
+            print("  ! akış yanıtı okunamadı:", e)
+
+    def kapat(self):
+        try:
+            self.browser.close()
         except Exception:
             pass
-        if "/login" in page.url or "/i/flow" in page.url or "/account/access" in page.url:
-            page.screenshot(path="debug.png", full_page=True)
-            browser.close()
-            raise RuntimeError("X oturumu açılmadı (adres: %s). Çerezler eskimiş ya da hesap doğrulama istiyor." % page.url)
 
-        # "Takip edilenler" sekmesi: kronolojik akış (HomeLatestTimeline)
+    def _giris_kontrol(self):
+        u = self.page.url
+        if "/login" in u or "/i/flow" in u or "/account/access" in u:
+            raise RuntimeError("X oturumu açılmadı (adres: %s). Çerezler eskimiş ya da hesap doğrulama istiyor." % u)
         try:
-            sekmeler = page.get_by_role("tab")
-            if sekmeler.count() >= 2:
+            govde = self.page.inner_text("body")[:400]
+        except Exception:
+            govde = ""
+        if "Güvenlik doğrulaması" in govde or "Verify you are human" in govde or "Gerçek kişi" in govde:
+            raise RuntimeError("Cloudflare doğrulama sayfası çıktı")
+
+    def tur(self, geri_saat, max_kaydirma, ilk):
+        """Akışı yükler, geri_saat kadar geriye iner; bu turda bulunan tweet'leri döner."""
+        self.bulunan = {}
+        self.graphql.clear()
+        sinir = datetime.now(timezone.utc) - timedelta(hours=geri_saat)
+        if ilk:
+            hedef = f"https://x.com/i/lists/{LISTE_ID}" if LISTE_ID else "https://x.com/home"
+            self.page.goto(hedef, wait_until="domcontentloaded", timeout=120_000)
+        else:
+            self.page.reload(wait_until="domcontentloaded", timeout=120_000)
+        try:
+            self.page.wait_for_selector('[data-testid="primaryColumn"]', timeout=60_000)
+        except Exception:
+            pass
+        self.page.wait_for_timeout(3000)
+        self._giris_kontrol()
+
+        # "Takip edilenler" (kronolojik) sekmesi; seçiliyse dokunma (liste sayfasında gerekmez)
+        try:
+            if LISTE_ID:
+                raise StopIteration
+            sekmeler = self.page.get_by_role("tab")
+            if sekmeler.count() >= 2 and sekmeler.nth(1).get_attribute("aria-selected") != "true":
                 sekmeler.nth(1).click()
-                page.wait_for_timeout(4000)
-        except Exception:
+                self.page.wait_for_timeout(4000)
+        except (Exception, StopIteration):
             pass
 
-        for i in range(MAX_KAYDIRMA):
-            page.mouse.wheel(0, random.randint(2500, 3500))
-            page.wait_for_timeout(random.randint(1800, 3000))
-            if bulunan:
-                en_eski = min(t["date"] for t in bulunan.values())
-                if en_eski < sinir and i >= 3:
+        dom_say = dom_topla(self.page, self.bulunan)
+        bos_tur = 0
+        for i in range(max_kaydirma):
+            once = len(self.bulunan)
+            self.page.mouse.wheel(0, random.randint(2000, 3000))
+            self.page.wait_for_timeout(random.randint(3000, 5000))
+            dom_say += dom_topla(self.page, self.bulunan)
+            if i == 4 and not self.bulunan:
+                break
+            if len(self.bulunan) == once:
+                bos_tur += 1
+                if bos_tur in (3, 6):
+                    self.page.mouse.wheel(0, -1500)
+                    self.page.wait_for_timeout(2000)
+                if bos_tur >= 8:
+                    print(f"  akış {i + 1}. kaydırmada durdu (yeni tweet yüklenmiyor)")
                     break
+            else:
+                bos_tur = 0
+            if self.bulunan and i >= 2 and min(t["date"] for t in self.bulunan.values()) < sinir:
+                break
 
-        if not bulunan:
-            page.screenshot(path="debug.png", full_page=True)
-        browser.close()
-    return list(bulunan.values())
+        print(f"  X istekleri: {dict(self.graphql) or 'YOK'} | ekrandan: {dom_say}")
+        if self.bulunan:
+            en_eski = min(t["date"] for t in self.bulunan.values()).astimezone(timezone(timedelta(hours=3)))
+            print(f"  inilen en eski tweet: {en_eski:%d.%m %H:%M} (hedef {geri_saat:g} saat)")
+        else:
+            try:
+                print("  sayfa metni:", self.page.inner_text("body")[:500].replace("\n", " | "))
+            except Exception:
+                pass
+            self.page.screenshot(path="debug.png", full_page=True)
+        self.page.mouse.wheel(0, -200000)          # bir sonraki tur için başa dön
+        return list(self.bulunan.values())
 
 
-# ----------------------------------------------------------------- ana akış
+def gonder(tweetler, gonderilen):
+    """Takipteki hesapların yeni tweet'lerini news'e yollar. Eklenen sayısını döner."""
+    hesaplar = news_hesaplar()
+    gruplar, bilinmeyen = defaultdict(list), defaultdict(int)
+    for t in tweetler:
+        if t["id"] in gonderilen:
+            continue
+        k = t["user"].lower()
+        if k not in hesaplar:
+            bilinmeyen[t["user"]] += 1
+            continue
+        if t["reply"] or not t["text"]:
+            continue
+        gruplar[hesaplar[k]["user"]].append(t)
+
+    toplam = 0
+    for hesap, ts in sorted(gruplar.items()):
+        items = [{"title": t["text"], "link": f"https://x.com/{t['user']}/status/{t['id']}",
+                  "date": t["date"].astimezone(timezone.utc).isoformat().replace("+00:00", "Z")} for t in ts]
+        j = news_gonder(hesap, items=items) or {}
+        if j.get("ok"):
+            gonderilen.update(t["id"] for t in ts)
+        eklenen = j.get("added", 0) or 0
+        toplam += eklenen
+        print(f"    @{hesap}: {len(items)} tweet → {eklenen} yeni")
+    news_bitti()
+    if bilinmeyen:
+        print("  linkler'de olmayan (atlandı):",
+              ", ".join(f"@{u}({n})" for u, n in sorted(bilinmeyen.items(), key=lambda x: -x[1])[:15]))
+    return toplam
+
+
+def oturum_bitisi():
+    """SURE_DK'yı üst sınır alır; BITIS_SAATLERI verilmişse en az 30 dk sonraki ilk saatte biter."""
+    simdi = datetime.now(TR)
+    ust = simdi + timedelta(minutes=SURE_DK)
+    adaylar = []
+    for hm in filter(None, (x.strip() for x in BITIS_SAATLERI.split(","))):
+        h, m = map(int, hm.split(":"))
+        t = simdi.replace(hour=h % 24, minute=m, second=0, microsecond=0)
+        if t <= simdi + timedelta(minutes=30):
+            t += timedelta(days=1)
+        adaylar.append(t)
+    bitis = min([ust] + adaylar)
+    return bitis.timestamp()
+
 
 def main():
     eksik = [k for k, v in {"NEWS_WEBAPP_URL": WEBAPP, "NEWS_WEBHOOK_KEY": KEY,
@@ -199,52 +347,56 @@ def main():
     if eksik:
         sys.exit("Eksik secret: " + ", ".join(eksik))
 
-    hesaplar = news_hesaplar()
-    print(f"news: {len(hesaplar)} X hesabı takipte")
-
-    try:
-        tweetler = akisi_oku()
-    except Exception as e:
-        print("HATA:", e)
-        news_bitti()
-        sys.exit(1)
-
-    print(f"akış: {len(tweetler)} tweet okundu")
-    if not tweetler:
-        news_bitti()
-        sys.exit("Akıştan hiç tweet gelmedi (debug.png'ye bakın).")
-
-    gruplar = defaultdict(list)
-    bilinmeyen = defaultdict(int)
-    for t in tweetler:
-        k = t["user"].lower()
-        if k not in hesaplar:
-            bilinmeyen[t["user"]] += 1
-            continue
-        if t["reply"] or not t["text"]:
-            continue
-        gruplar[hesaplar[k]["user"]].append({
-            "title": t["text"],
-            "link": f"https://x.com/{t['user']}/status/{t['id']}",
-            "date": t["date"].astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-        })
-
-    toplam = 0
-    for hesap, items in sorted(gruplar.items()):
-        j = news_gonder(hesap, items=items)
-        eklenen = j.get("added", 0) if j else 0
-        toplam += eklenen or 0
-        print(f"  @{hesap}: {len(items)} tweet → {eklenen} yeni")
-
+    print(f"news: {len(news_hesaplar())} X hesabı takipte")
     news_bitti()
-    print(f"TOPLAM: {toplam} yeni haber eklendi, {len(gruplar)} hesaptan")
-    if bilinmeyen:
-        print("linkler sekmesinde olmayan (atlandı):",
-              ", ".join(f"@{u}({n})" for u, n in sorted(bilinmeyen.items(), key=lambda x: -x[1])[:20]))
-    takipte_olmayan = sorted(a["user"] for k, a in hesaplar.items() if k not in {t["user"].lower() for t in tweetler})
-    if takipte_olmayan:
-        print(f"Bu turda akışta görünmeyen {len(takipte_olmayan)} hesap (newscenter724 takip ediyor mu?):",
-              ", ".join(takipte_olmayan[:40]))
+    bitis = oturum_bitisi()
+    print(f"hedef: {'X listesi ' + LISTE_ID if LISTE_ID else 'ana akış (Takip edilenler)'} · "
+          f"oturum bitişi {datetime.fromtimestamp(bitis, TR):%H:%M} TR")
+    gonderilen, genel, hata_ust_uste, tur_no, basarili = set(), 0, 0, 0, 0
+
+    with sync_playwright() as p:
+        ot = Oturum(p)
+        try:
+            while True:
+                tur_no += 1
+                ilk = tur_no == 1
+                baslangic = time.time()
+                saat = datetime.now(TR).strftime("%H:%M")
+                print(f"\n=== {tur_no}. tur · {saat} TR ===")
+                try:
+                    geri = GERI_SAAT if ilk or basarili == 0 else max(1.0, ARALIK_DK * 3 / 60)
+                    tweetler = ot.tur(geri, MAX_KAYDIRMA if ilk else 40, ilk=ilk or basarili == 0)
+                    print(f"  akış: {len(tweetler)} tweet okundu")
+                    if tweetler:
+                        n = gonder(tweetler, gonderilen)
+                        genel += n
+                        basarili += 1
+                        print(f"  bu tur {n} yeni haber · toplam {genel}")
+                        hata_ust_uste = 0
+                    else:
+                        hata_ust_uste += 1
+                except Exception as e:
+                    hata_ust_uste += 1
+                    print("  HATA:", e)
+                    try:
+                        ot.page.screenshot(path="debug.png", full_page=True)
+                    except Exception:
+                        pass
+                if hata_ust_uste >= 3:
+                    print("\n3 tur üst üste başarısız: oturum kapatılıyor.")
+                    break
+                kalan = bitis - time.time()
+                if kalan < 60:
+                    break
+                bekle = min(kalan, max(60, ARALIK_DK * 60 - (time.time() - baslangic)))
+                print(f"  sonraki tur {bekle / 60:.0f} dk sonra")
+                time.sleep(bekle)
+        finally:
+            ot.kapat()
+
+    print(f"\nOTURUM BİTTİ: {tur_no} tur, {basarili} başarılı, toplam {genel} yeni haber.")
+    if basarili == 0:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
