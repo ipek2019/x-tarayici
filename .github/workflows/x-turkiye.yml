@@ -1,0 +1,75 @@
+name: X tarama (genel 20-24)
+
+on:
+  schedule:
+    # Türkiye saatiyle 20:00'de başlar, 24:00'te biter (cron UTC'dir: TR = UTC+3)
+    - cron: '0 17 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: x-genel
+  cancel-in-progress: false
+
+jobs:
+  tara:
+    runs-on: ubuntu-latest
+    timeout-minutes: 275
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Python paketleri
+        run: pip install -r requirements.txt
+
+      - name: Chromium önbelleği
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Chromium
+        run: python -m playwright install --with-deps --only-shell chromium
+
+      # Tor varsayılan olarak açık. Kapatmak için: Settings → Secrets and variables → Actions
+      # → Variables → USE_TOR = false
+      - name: Tor
+        if: vars.USE_TOR != 'false'
+        run: |
+          sudo apt-get install -y tor
+          # Aynı çıkış IP'si oturum boyunca kalsın: devre 5 saat yenilenmesin
+          echo "MaxCircuitDirtiness 18000" | sudo tee -a /etc/tor/torrc
+          sudo systemctl restart tor
+          for i in $(seq 1 30); do
+            curl -s --socks5-hostname 127.0.0.1:9050 https://check.torproject.org/api/ip | grep -q '"IsTor":true' && { echo "Tor hazır"; exit 0; }
+            sleep 3
+          done
+          echo "Tor bağlanamadı"; exit 1
+
+      - name: Tara ve news tablosuna gönder
+        env:
+          NEWS_WEBAPP_URL: ${{ secrets.NEWS_WEBAPP_URL }}
+          NEWS_WEBHOOK_KEY: ${{ secrets.NEWS_WEBHOOK_KEY }}
+          X_AUTH_TOKEN: ${{ secrets.X_AUTH_TOKEN }}
+          X_CT0: ${{ secrets.X_CT0 }}
+          PROXY: ${{ vars.USE_TOR != 'false' && 'socks5://127.0.0.1:9050' || '' }}
+          PYTHONUNBUFFERED: '1'
+          LISTE_ID: ''               # boş = ana akış, "Takip edilenler" (256 hesap)
+          BITIS_SAATLERI: '00:00'    # gece yarısı kapanır
+          SURE_DK: '250'             # en fazla ~4 saat
+          ARALIK_DK: '15'            # aşağı kay → yenile → tekrar kay, 15 dakikada bir
+          GERI_SAAT: '21'            # ilk turda dünkü 24:00'ten bu yana inilir
+          MAX_KAYDIRMA: '400' 
+        run: python tara.py
+
+      - name: Hata ekran görüntüsü
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-ekran
+          path: debug.png
+          retention-days: 3
+          if-no-files-found: ignore
