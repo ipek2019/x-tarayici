@@ -1,19 +1,23 @@
-name: X tarama (genel 20-24)
+name: X tarama (Türkiye 00:05-18)
 
 on:
   schedule:
-    # Türkiye saatiyle 20:00'de başlar, 24:00'te biter (cron UTC'dir: TR = UTC+3)
-    - cron: '0 17 * * *'
+    # Türkiye listesi 00:05-18:00 arası, 4 parça hâlinde (GitHub bir işi en fazla 6 saat çalıştırır).
+    # Saatler UTC'dir: 00:05, 04:30, 09:00, 13:30 TR
+    - cron: '5 21 * * *'
+    - cron: '30 1 * * *'
+    - cron: '0 6 * * *'
+    - cron: '30 10 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: x-genel
+  group: x-turkiye
   cancel-in-progress: false
 
 jobs:
   tara:
     runs-on: ubuntu-latest
-    timeout-minutes: 275
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
 
@@ -57,12 +61,12 @@ jobs:
           X_CT0: ${{ secrets.X_CT0 }}
           PROXY: ${{ vars.USE_TOR != 'false' && 'socks5://127.0.0.1:9050' || '' }}
           PYTHONUNBUFFERED: '1'
-          LISTE_ID: ''               # boş = ana akış, "Takip edilenler" (256 hesap)
-          BITIS_SAATLERI: '00:00'    # gece yarısı kapanır
-          SURE_DK: '250'             # en fazla ~4 saat
-          ARALIK_DK: '15'            # aşağı kay → yenile → tekrar kay, 15 dakikada bir
-          GERI_SAAT: '21'            # ilk turda dünkü 24:00'ten bu yana inilir
-          MAX_KAYDIRMA: '400' 
+          LISTE_ID: '2130659753722327315'           # @newscenter724 "türkiye haber" listesi (41 hesap)
+          BITIS_SAATLERI: '04:30,09:00,13:30,18:00' # her parça bir sonraki saatte kapanır
+          SURE_DK: '290'
+          ARALIK_DK: '15'
+          GERI_SAAT: '7'             # ilk turda dünkü 18:00'den bu yana inilir
+          MAX_KAYDIRMA: '200' 
         run: python tara.py
 
       - name: Hata ekran görüntüsü
