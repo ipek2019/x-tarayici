@@ -36,6 +36,15 @@ Bu program @newscenter724 hesabının X akışlarını uzun bir tarayıcı oturu
 
 Türkiye taraması GitHub'ın 6 saatlik iş sınırına takılmaması için dört parçaya bölünmüştür. Her parça bir sonraki parçanın başladığı saatte kapanır.
 
+## Başlatma (D74, 10.12)
+GitHub'ın zamanlı (cron) çalışmaları bu depoda saatlerce gecikiyordu (09.12 20:00 işi 10.12 09:40'ta başladı). İşleri artık news Apps Script'teki `XTetik.js` tam saatinde (±15 dk) GitHub API ile başlatır.
+- Variables → `APPS_SCRIPT_TETIK` = `true` olunca cron işi başlatmaz (cron yedek olarak dosyada durur).
+- `CALISMA_ARALIGI`: iş bu TR saatleri dışında başlarsa taramadan çıkar (genel `19:30-24:00`, Türkiye `00:00-18:00`). Böylece gecikmiş bir iş ötekiyle çakışmaz.
+- news "busy" derse (başka tarayıcı tur atıyor, ör. öteki iş ya da Tampermonkey) iş hata saymaz, `BUSY_BEKLE_DK` (35) dakikaya kadar dakikada bir yeniden sorar.
+
+## Açıklama (özet) sütunu (D74)
+Tweet'e bağlı haber kartının başlığı ve açıklaması `summary` olarak gönderilir ve news'te özet sütununa yazılır. Haber başlığı sütununa tweet metni linkler çıkarılmış olarak yazılır. Metin yalnız linkse kartın başlığı kullanılır.
+
 ## Tor
 Tor **varsayılan olarak açıktır**. Tor olmadan GitHub'ın IP adreslerinden X'e bağlanınca Cloudflare doğrulama sayfası çıkıyor. İş akışı Tor'u `MaxCircuitDirtiness 18000` ayarıyla başlatır. Böylece oturum boyunca aynı çıkış IP'si kullanılır ve hesap tur başına farklı bir ülkeden bağlanmış görünmez.
 
