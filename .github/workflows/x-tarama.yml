@@ -12,6 +12,9 @@ concurrency:
 
 jobs:
   tara:
+    # D74: news Apps Script (XTetik.js) işi tam saatinde başlatır. APPS_SCRIPT_TETIK=true iken GitHub'ın
+    # geciken cron'u işi başlatmaz; elle (Run workflow) ve Apps Script'ten başlatma her zaman çalışır.
+    if: github.event_name != 'schedule' || vars.APPS_SCRIPT_TETIK != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 275
     steps:
@@ -57,6 +60,7 @@ jobs:
           X_CT0: ${{ secrets.X_CT0 }}
           PROXY: ${{ vars.USE_TOR != 'false' && 'socks5://127.0.0.1:9050' || '' }}
           PYTHONUNBUFFERED: '1'
+          CALISMA_ARALIGI: '19:30-24:00'   # bu TR saatleri dışında başlarsa taramadan çıkar (gecikmeli cron)
           LISTE_ID: ''               # boş = ana akış, "Takip edilenler" (256 hesap)
           BITIS_SAATLERI: '00:00'    # gece yarısı kapanır
           SURE_DK: '250'             # en fazla ~4 saat
