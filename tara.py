@@ -17,10 +17,13 @@ Ortam değişkenleri (GitHub Secrets):
   ARALIK_DK         akış kaç dakikada bir yenilensin (varsayılan 15)
   LISTE_ID          doluysa ana akış yerine bu X listesi okunur (ör. türkiye haber listesi)
   BITIS_SAATLERI    oturumun biteceği TR saatleri; şimdiden en az 30 dk sonraki ilki seçilir
+  CALISMA_ARALIGI   ör. "19:30-24:00": iş bu TR saatleri dışında başlarsa taramadan çıkar
+                    (GitHub'ın saatlerce geciken zamanlı çalışmaları öteki işle çakışmasın)
 """
 import json
 import os
 import random
+import re
 import sys
 import time
 import uuid
@@ -42,6 +45,10 @@ SURE_DK = float(os.environ.get("SURE_DK", "240"))          # oturum ne kadar aç
 ARALIK_DK = float(os.environ.get("ARALIK_DK", "15"))       # akış kaç dakikada bir yenilensin
 LISTE_ID = os.environ.get("LISTE_ID", "").strip()          # boşsa ana akış (Takip edilenler), doluysa bu X listesi
 BITIS_SAATLERI = os.environ.get("BITIS_SAATLERI", "").strip()  # ör. "04:30,09:00,13:30,18:00" (TR saati)
+CALISMA_ARALIGI = os.environ.get("CALISMA_ARALIGI", "").strip()  # ör. "19:30-24:00" (TR saati)
+BUSY_BEKLE_DK = float(os.environ.get("BUSY_BEKLE_DK", "35"))   # news "busy" derse en çok kaç dk beklensin
+OZET_UZUNLUK = 400
+URL_RE = re.compile(r"https?://\S+")
 TR = timezone(timedelta(hours=3))
 CLIENT = "github-" + uuid.uuid4().hex[:8]
 
@@ -49,6 +56,38 @@ TIMELINE_ADLARI = ("HomeLatestTimeline", "HomeTimeline", "ListLatestTweetsTimeli
 
 
 # ----------------------------------------------------------------- ayrıştırma
+
+def _kart(r):
+    """Tweet'e bağlı haber kartı (link önizlemesi): {title, description, url}; yoksa boş sözlük."""
+    leg = ((r.get("card") or {}).get("legacy") or {})
+    bv = leg.get("binding_values") or []
+    if isinstance(bv, dict):                                   # eski biçim: {anahtar: {string_value}}
+        bv = [{"key": k, "value": v} for k, v in bv.items()]
+    d = {}
+    for b in bv:
+        if isinstance(b, dict) and isinstance(b.get("value"), dict) and b["value"].get("string_value"):
+            d[b.get("key")] = b["value"]["string_value"]
+    return {"title": d.get("title", ""), "description": d.get("description", ""), "url": d.get("card_url", "")}
+
+
+def baslik_ozet(text, kart):
+    """Başlık: tweet metni, içindeki linkler çıkarılmış (boş kalırsa kartın başlığı).
+    Özet: kartın açıklaması; yoksa başlıktan farklıysa kartın başlığı."""
+    baslik = " ".join(URL_RE.sub(" ", text or "").split()).strip(" -–—|:·")
+    kb = " ".join((kart.get("title") or "").split())
+    ka = " ".join((kart.get("description") or "").split())
+    if not baslik:
+        baslik = kb or " ".join((text or "").split())
+    norm = lambda x: re.sub(r"\W+", " ", x.lower()).strip()
+    ozet = ka
+    if not ozet and kb and norm(kb) not in norm(baslik):
+        ozet = kb
+    elif ozet and kb and norm(kb) not in norm(baslik) and norm(kb) not in norm(ozet):
+        ozet = kb + ". " + ozet                                 # kart başlığı tweet'te yoksa özetin başına
+    if norm(ozet) == norm(baslik):
+        ozet = ""
+    return baslik, ozet[:OZET_UZUNLUK]
+
 
 def _tweet_coz(r):
     """tweet_results.result düğümünden {id, user, text, date} çıkarır; olmazsa None."""
@@ -80,10 +119,12 @@ def _tweet_coz(r):
         d = parsedate_to_datetime(leg["created_at"])
     except Exception:
         return None
+    baslik, ozet = baslik_ozet(text, _kart(r))
     return {
         "id": tid,
         "user": user,
-        "text": " ".join(text.split()),
+        "text": baslik,
+        "summary": ozet,
         "date": d,
         "reply": bool(leg.get("in_reply_to_status_id_str")),
     }
@@ -107,11 +148,22 @@ def tweetleri_bul(veri, out):
 # ----------------------------------------------------------------- news uç noktası
 
 def news_hesaplar():
-    r = requests.get(WEBAPP, params={"action": "accounts", "key": KEY, "client": CLIENT}, timeout=120)
-    j = r.json()
-    if not j.get("ok"):
+    """Takipteki hesaplar. news başka bir tarayıcı tur atarken "busy" der (TOUR_LOCK, ör. öteki iş ya da
+    Tampermonkey): o zaman hata saymadan dakikada bir yeniden sorar, en çok BUSY_BEKLE_DK."""
+    son = time.time() + BUSY_BEKLE_DK * 60
+    while True:
+        r = requests.get(WEBAPP, params={"action": "accounts", "key": KEY, "client": CLIENT}, timeout=120)
+        try:
+            j = r.json()
+        except ValueError:
+            raise RuntimeError(f"news uç noktası JSON vermedi (HTTP {r.status_code}): {r.text[:200]!r}")
+        if j.get("ok"):
+            return {a["user"].lower(): a for a in j["accounts"]}
+        if j.get("error") == "busy" and time.time() < son:
+            print("  news meşgul (başka tarayıcı tur atıyor); 1 dk sonra yeniden")
+            time.sleep(60)
+            continue
         raise RuntimeError("news uç noktası: " + str(j.get("error")))
-    return {a["user"].lower(): a for a in j["accounts"]}
 
 
 def news_gonder(hesap, items=None, hata=None):
@@ -176,7 +228,8 @@ def dom_topla(page, bulunan):
             d = datetime.fromisoformat(k["date"].replace("Z", "+00:00"))
         except Exception:
             continue
-        bulunan[tid] = {"id": tid, "user": parca[0], "text": " ".join((k["text"] or "").split()),
+        baslik, _ = baslik_ozet(k["text"] or "", {})
+        bulunan[tid] = {"id": tid, "user": parca[0], "text": baslik, "summary": "",
                         "date": d, "reply": False}
         n += 1
     return n
@@ -323,7 +376,8 @@ def gonder(tweetler, gonderilen):
 
     toplam = 0
     for hesap, ts in sorted(gruplar.items()):
-        items = [{"title": t["text"], "link": f"https://x.com/{t['user']}/status/{t['id']}",
+        items = [{"title": t["text"], "summary": t.get("summary", ""),
+                  "link": f"https://x.com/{t['user']}/status/{t['id']}",
                   "date": t["date"].astimezone(timezone.utc).isoformat().replace("+00:00", "Z")} for t in ts]
         j = news_gonder(hesap, items=items) or {}
         if j.get("ok"):
@@ -353,7 +407,23 @@ def oturum_bitisi():
     return bitis.timestamp()
 
 
+def pencere_disi():
+    """CALISMA_ARALIGI verilmişse ve şimdi (TR) bu aralıkta değilse açıklama döner; içindeyse None."""
+    if not CALISMA_ARALIGI:
+        return None
+    a, b = [x.strip() for x in CALISMA_ARALIGI.split("-")]
+    dk = lambda hm: int(hm.split(":")[0]) * 60 + int(hm.split(":")[1])
+    s = datetime.now(TR)
+    simdi, bas, bit = s.hour * 60 + s.minute, dk(a), dk(b)
+    icinde = bas <= simdi < bit if bas < bit else (simdi >= bas or simdi < bit)
+    return None if icinde else f"şimdi {s:%H:%M} TR, çalışma aralığı {CALISMA_ARALIGI}"
+
+
 def main():
+    disari = pencere_disi()
+    if disari:
+        print(f"Çalışma aralığı dışında başladı ({disari}); tarama yapılmadan çıkılıyor.")
+        return
     eksik = [k for k, v in {"NEWS_WEBAPP_URL": WEBAPP, "NEWS_WEBHOOK_KEY": KEY,
                             "X_AUTH_TOKEN": AUTH, "X_CT0": CT0}.items() if not v]
     if eksik:
