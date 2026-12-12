@@ -20,6 +20,7 @@ Ortam değişkenleri (GitHub Secrets):
   CALISMA_ARALIGI   ör. "19:30-24:00": iş bu TR saatleri dışında başlarsa taramadan çıkar
                     (GitHub'ın saatlerce geciken zamanlı çalışmaları öteki işle çakışmasın)
 """
+import html
 import json
 import os
 import random
@@ -28,6 +29,7 @@ import sys
 import time
 import uuid
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -49,6 +51,18 @@ CALISMA_ARALIGI = os.environ.get("CALISMA_ARALIGI", "").strip()  # ör. "19:30-2
 BUSY_BEKLE_DK = float(os.environ.get("BUSY_BEKLE_DK", "35"))   # news "busy" derse en çok kaç dk beklensin
 OZET_UZUNLUK = 400
 URL_RE = re.compile(r"https?://\S+")
+# 12.12.2026 (D78): kartı gelmeyen linkli tweet'lerde makalenin açıklaması (og:description) okunur
+ACIKLAMA_OKU = os.environ.get("ACIKLAMA_OKU", "1") != "0"
+ACIKLAMA_MAKS = int(os.environ.get("ACIKLAMA_MAKS", "80"))   # tur başına en çok kaç sayfa
+ATLA_ALAN = re.compile(r"^https?://(?:[^/]*\.)?(x\.com|twitter\.com|t\.co|instagram\.com|facebook\.com|fb\.watch|tiktok\.com|threads\.net)(/|$)", re.I)
+META_RE = [re.compile(p, re.I | re.S) for p in (
+    r'<meta[^>]+(?:property|name)=["\'](?:og:description)["\'][^>]*content=["\']([^"\']+)',
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']og:description',
+    r'<meta[^>]+(?:property|name)=["\']twitter:description["\'][^>]*content=["\']([^"\']+)',
+    r'<meta[^>]+name=["\']description["\'][^>]*content=["\']([^"\']+)',
+)]
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+_ACIKLAMA_ONBELLEK = {}
 TR = timezone(timedelta(hours=3))
 CLIENT = "github-" + uuid.uuid4().hex[:8]
 
@@ -73,9 +87,11 @@ def _kart(r):
 def baslik_ozet(text, kart):
     """Başlık: tweet metni, içindeki linkler çıkarılmış (boş kalırsa kartın başlığı).
     Özet: kartın açıklaması; yoksa başlıktan farklıysa kartın başlığı."""
-    baslik = " ".join(URL_RE.sub(" ", text or "").split()).strip(" -–—|:·")
-    kb = " ".join((kart.get("title") or "").split())
-    ka = " ".join((kart.get("description") or "").split())
+    # 12.12.2026 (D78): X metni HTML kodlu gelir ("S&amp;P 500" → "S&P 500")
+    text = html.unescape(text or "")
+    baslik = " ".join(URL_RE.sub(" ", text).split()).strip(" -–—|:·")
+    kb = " ".join(html.unescape(kart.get("title") or "").split())
+    ka = " ".join(html.unescape(kart.get("description") or "").split())
     if not baslik:
         baslik = kb or " ".join((text or "").split())
     norm = lambda x: re.sub(r"\W+", " ", x.lower()).strip()
@@ -119,12 +135,15 @@ def _tweet_coz(r):
         d = parsedate_to_datetime(leg["created_at"])
     except Exception:
         return None
-    baslik, ozet = baslik_ozet(text, _kart(r))
+    kart = _kart(r)
+    baslik, ozet = baslik_ozet(text, kart)
+    dis = [u.get("expanded_url") for u in (ent.get("urls") or []) if u.get("expanded_url") and not ATLA_ALAN.match(u["expanded_url"])]
     return {
         "id": tid,
         "user": user,
         "text": baslik,
         "summary": ozet,
+        "dis_link": (kart.get("url") if kart.get("url") and not ATLA_ALAN.match(kart["url"]) else "") or (dis[0] if dis else ""),
         "date": d,
         "reply": bool(leg.get("in_reply_to_status_id_str")),
     }
@@ -229,8 +248,9 @@ def dom_topla(page, bulunan):
         except Exception:
             continue
         baslik, _ = baslik_ozet(k["text"] or "", {})
+        dis = [u for u in URL_RE.findall(k["text"] or "") if not ATLA_ALAN.match(u)]
         bulunan[tid] = {"id": tid, "user": parca[0], "text": baslik, "summary": "",
-                        "date": d, "reply": False}
+                        "dis_link": dis[0] if dis else "", "date": d, "reply": False}
         n += 1
     return n
 
@@ -359,6 +379,46 @@ class Oturum:
         return list(self.bulunan.values())
 
 
+def aciklama_oku(url):
+    """Makale sayfasının og:description / description metni ('' olabilir). Hata vermez."""
+    if url in _ACIKLAMA_ONBELLEK:
+        return _ACIKLAMA_ONBELLEK[url]
+    sonuc = ""
+    try:
+        r = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "tr,en;q=0.8"}, timeout=8, stream=True, allow_redirects=True)
+        if r.status_code < 400 and "html" in (r.headers.get("content-type") or "html"):
+            ham = r.raw.read(300000, decode_content=True).decode(r.encoding or "utf-8", "ignore")
+            for rx in META_RE:
+                m = rx.search(ham)
+                if m:
+                    sonuc = " ".join(html.unescape(m.group(1)).split())
+                    break
+        r.close()
+    except Exception:
+        pass
+    _ACIKLAMA_ONBELLEK[url] = sonuc
+    return sonuc
+
+
+def aciklamalari_tamamla(ts):
+    """Özeti boş ama dış linki olan tweet'lere makalenin açıklamasını yazar (paralel, sınırlı)."""
+    if not ACIKLAMA_OKU:
+        return 0
+    adaylar = [t for t in ts if not t.get("summary") and t.get("dis_link")][:ACIKLAMA_MAKS]
+    if not adaylar:
+        return 0
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        sonuc = list(ex.map(lambda t: aciklama_oku(t["dis_link"]), adaylar))
+    n = 0
+    norm = lambda x: re.sub(r"\W+", " ", x.lower()).strip()
+    for t, a in zip(adaylar, sonuc):
+        if a and norm(a) != norm(t["text"]) and norm(a) not in norm(t["text"]):
+            t["summary"] = a[:OZET_UZUNLUK]
+            n += 1
+    print(f"  açıklama okundu: {n}/{len(adaylar)} kartsız linkli tweet")
+    return n
+
+
 def gonder(tweetler, gonderilen):
     """Takipteki hesapların yeni tweet'lerini news'e yollar. Eklenen sayısını döner."""
     hesaplar = news_hesaplar()
@@ -374,6 +434,7 @@ def gonder(tweetler, gonderilen):
             continue
         gruplar[hesaplar[k]["user"]].append(t)
 
+    aciklamalari_tamamla([t for ts in gruplar.values() for t in ts])   # D78
     toplam = 0
     for hesap, ts in sorted(gruplar.items()):
         items = [{"title": t["text"], "summary": t.get("summary", ""),

@@ -72,3 +72,7 @@ Not: Bu çerezler, o tarayıcıda X'ten **çıkış yapılırsa** geçersizleşi
 
 ## Dakika kotası
 Depo herkese açık (public) olduğu için GitHub Actions dakikaları sınırsızdır. Depo özel (private) yapılırsa ücretsiz kota ayda 2000 dakika olur. Bu kota günlük yaklaşık 4 + 18 saatlik çalışmaya yetmez.
+
+## D78 (12.12.2026): HTML kodları ve kartsız linkler
+- Tweet metni ve haber kartı HTML kodlu gelir; artık çözülür (`S&amp;P 500` → `S&P 500`).
+- Tweet'te dış link var ama X haber kartı göndermemişse, makale sayfasının açıklaması (`og:description`, yoksa `description`) okunur ve özet olarak gönderilir. Tur başına en çok `ACIKLAMA_MAKS` (80) sayfa, 8 paralel, sayfa başına 8 sn. x.com, instagram, facebook, tiktok, threads linkleri okunmaz. Kapatmak için iş akışına `ACIKLAMA_OKU: "0"`.
