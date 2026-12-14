@@ -19,6 +19,9 @@ Ortam değişkenleri (GitHub Secrets):
   BITIS_SAATLERI    oturumun biteceği TR saatleri; şimdiden en az 30 dk sonraki ilki seçilir
   CALISMA_ARALIGI   ör. "19:30-24:00": iş bu TR saatleri dışında başlarsa taramadan çıkar
                     (GitHub'ın saatlerce geciken zamanlı çalışmaları öteki işle çakışmasın)
+  MAKALE_LINKI      "1" (varsayılan): tweet'te haber linki varsa news'e x.com adresi yerine makalenin
+                    kendi adresi gider; makale sayfası X içinde değil, Tor (PROXY) üzerinden açılır.
+                    "0": eskisi gibi x.com/<hesap>/status/<id>
 """
 import html
 import json
@@ -53,7 +56,14 @@ OZET_UZUNLUK = 400
 URL_RE = re.compile(r"https?://\S+")
 # 12.12.2026 (D78): kartı gelmeyen linkli tweet'lerde makalenin açıklaması (og:description) okunur
 ACIKLAMA_OKU = os.environ.get("ACIKLAMA_OKU", "1") != "0"
-ACIKLAMA_MAKS = int(os.environ.get("ACIKLAMA_MAKS", "80"))   # tur başına en çok kaç sayfa
+ACIKLAMA_MAKS = int(os.environ.get("ACIKLAMA_MAKS", "150"))  # tur başına en çok kaç sayfa
+# 14.12.2026: haber linki makalenin kendi adresi olsun; makale sayfaları Tor üzerinden açılsın
+MAKALE_LINKI = os.environ.get("MAKALE_LINKI", "1") != "0"
+MAKALE_SN = float(os.environ.get("MAKALE_SN", "20"))          # Tor yavaş: sayfa başına süre
+# socks5h: alan adı çözümlemesi de Tor'da yapılır (DNS sızmasın)
+_TOR = PROXY.replace("socks5://", "socks5h://", 1) if PROXY.startswith("socks5://") else PROXY
+MAKALE_PROXY = {"http": _TOR, "https": _TOR} if _TOR else None
+IZ_PARAM = re.compile(r"^(utm_|fbclid$|gclid$|igshid$|mc_|ref$|ref_src$|s$|t$|share$|smid$|cmpid$)", re.I)
 ATLA_ALAN = re.compile(r"^https?://(?:[^/]*\.)?(x\.com|twitter\.com|t\.co|instagram\.com|facebook\.com|fb\.watch|tiktok\.com|threads\.net)(/|$)", re.I)
 META_RE = [re.compile(p, re.I | re.S) for p in (
     r'<meta[^>]+(?:property|name)=["\'](?:og:description)["\'][^>]*content=["\']([^"\']+)',
@@ -379,43 +389,65 @@ class Oturum:
         return list(self.bulunan.values())
 
 
+def temiz_link(url):
+    """İzleme parametrelerini (utm_*, fbclid…) ve #… kısmını atar: aynı makale news'te tek satır olsun."""
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    try:
+        u = urlsplit(url)
+        q = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if not IZ_PARAM.match(k)]
+        return urlunsplit((u.scheme, u.netloc, u.path, urlencode(q), ""))
+    except Exception:
+        return url
+
+
 def aciklama_oku(url):
-    """Makale sayfasının og:description / description metni ('' olabilir). Hata vermez."""
+    """Makale sayfasını Tor (PROXY) üzerinden açar. Döner: (açıklama, son adres).
+    Açıklama og:description / description ('' olabilir); son adres yönlendirmelerden sonraki makale adresi
+    (açılamazsa ''). Hata vermez."""
     if url in _ACIKLAMA_ONBELLEK:
         return _ACIKLAMA_ONBELLEK[url]
-    sonuc = ""
+    sonuc, son = "", ""
     try:
-        r = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "tr,en;q=0.8"}, timeout=8, stream=True, allow_redirects=True)
-        if r.status_code < 400 and "html" in (r.headers.get("content-type") or "html"):
-            ham = r.raw.read(300000, decode_content=True).decode(r.encoding or "utf-8", "ignore")
-            for rx in META_RE:
-                m = rx.search(ham)
-                if m:
-                    sonuc = " ".join(html.unescape(m.group(1)).split())
-                    break
+        r = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "tr,en;q=0.8"}, timeout=MAKALE_SN,
+                         stream=True, allow_redirects=True, proxies=MAKALE_PROXY)
+        if r.status_code < 400:
+            son = r.url
+            if "html" in (r.headers.get("content-type") or "html"):
+                ham = r.raw.read(300000, decode_content=True).decode(r.encoding or "utf-8", "ignore")
+                for rx in META_RE:
+                    m = rx.search(ham)
+                    if m:
+                        sonuc = " ".join(html.unescape(m.group(1)).split())
+                        break
         r.close()
     except Exception:
         pass
-    _ACIKLAMA_ONBELLEK[url] = sonuc
-    return sonuc
+    _ACIKLAMA_ONBELLEK[url] = (sonuc, son)
+    return sonuc, son
 
 
 def aciklamalari_tamamla(ts):
-    """Özeti boş ama dış linki olan tweet'lere makalenin açıklamasını yazar (paralel, sınırlı)."""
-    if not ACIKLAMA_OKU:
+    """Dış linkli tweet'lerin makale sayfasını Tor üzerinden açar (paralel, sınırlı):
+    özeti boşsa makalenin açıklamasını yazar; MAKALE_LINKI açıksa makalenin son adresini "makale" alanına koyar."""
+    if not (ACIKLAMA_OKU or MAKALE_LINKI):
         return 0
-    adaylar = [t for t in ts if not t.get("summary") and t.get("dis_link")][:ACIKLAMA_MAKS]
+    adaylar = [t for t in ts if t.get("dis_link") and (MAKALE_LINKI or not t.get("summary"))][:ACIKLAMA_MAKS]
     if not adaylar:
         return 0
     with ThreadPoolExecutor(max_workers=8) as ex:
         sonuc = list(ex.map(lambda t: aciklama_oku(t["dis_link"]), adaylar))
-    n = 0
+    n = acilan = 0
     norm = lambda x: re.sub(r"\W+", " ", x.lower()).strip()
-    for t, a in zip(adaylar, sonuc):
-        if a and norm(a) != norm(t["text"]) and norm(a) not in norm(t["text"]):
+    for t, (a, son) in zip(adaylar, sonuc):
+        if MAKALE_LINKI:
+            # sayfa Tor'dan açılamadıysa yine de tweet'teki makale adresi kullanılır (x.com'a dönülmez)
+            t["makale"] = temiz_link(son or t["dis_link"])
+            acilan += bool(son)
+        if ACIKLAMA_OKU and not t.get("summary") and a and norm(a) != norm(t["text"]) and norm(a) not in norm(t["text"]):
             t["summary"] = a[:OZET_UZUNLUK]
             n += 1
-    print(f"  açıklama okundu: {n}/{len(adaylar)} kartsız linkli tweet")
+    print(f"  makale sayfası (Tor{'' if MAKALE_PROXY else ' YOK, doğrudan'}): {acilan}/{len(adaylar)} açıldı · "
+          f"özet eklendi: {n}")
     return n
 
 
@@ -438,7 +470,8 @@ def gonder(tweetler, gonderilen):
     toplam = 0
     for hesap, ts in sorted(gruplar.items()):
         items = [{"title": t["text"], "summary": t.get("summary", ""),
-                  "link": f"https://x.com/{t['user']}/status/{t['id']}",
+                  # 14.12.2026: haber linki makalenin kendisi; linksiz tweet'te x.com adresi
+                  "link": t.get("makale") or f"https://x.com/{t['user']}/status/{t['id']}",
                   "date": t["date"].astimezone(timezone.utc).isoformat().replace("+00:00", "Z")} for t in ts]
         j = news_gonder(hesap, items=items) or {}
         if j.get("ok"):
